@@ -7,7 +7,7 @@
 # THIS STAGE MUST NOT DEPEND ON src/. The fp32 export measured 1,686 s, and while the gate
 # lived in the same stage a one-line change under src/ re-ran all of it. The gate moved to
 # its own stage below; this one sees only docker/export_onnx.py.
-FROM python:3.12-slim AS exporter
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS exporter
 
 RUN pip install --no-cache-dir \
       "onnxruntime~=1.26.0" "huggingface_hub>=0.25" "transformers>=4.45" "torch>=2.4" \
@@ -57,7 +57,7 @@ RUN python /export_onnx.py gate \
 # layers were shared; each cold pull of it writes 9.2-12.3 GB to k8s-node1's root
 # filesystem, which is what filled that disk and cost 130 cached images to kubelet's image
 # GC on 2026-09-01. Anything added below the marker near the bottom re-ships per commit.
-FROM python:3.12-slim AS base
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS base
 
 WORKDIR /app
 
