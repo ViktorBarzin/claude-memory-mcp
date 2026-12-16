@@ -37,7 +37,7 @@ from typing import Any, Optional
 import asyncpg  # type: ignore[import-untyped]
 
 from claude_memory.api import metrics
-from claude_memory.api.visibility import viewer_for, visible_clause
+from claude_memory.api.visibility import readable_ids, viewer_for, visible_clause
 from claude_memory.embeddings import Embedder, select_embedder
 
 logger = logging.getLogger(__name__)
@@ -539,7 +539,25 @@ async def apply_link_semantics(
             touching.setdefault(e["src_id"], []).append(e)
             touching.setdefault(e["dst_id"], []).append(e)
 
-    _ingest(await _fetch_edges_touching(conn, user_id, ids0))
+    # Links are the caller's own, but an end may be a memory they cannot read (a share
+    # was revoked). Edges touching such a memory are dropped before any semantics run,
+    # so a hidden head never redirects, a hidden target never takes an attach slot, and
+    # no summary lists a hidden id. An admin reads everything, so nothing is checked.
+    viewer = viewer_for(user_id)
+    readable: set[int] = set(ids0)
+    unreadable: set[int] = set()
+
+    async def _readable_edges(fetched: list[Any]) -> list[Any]:
+        if viewer.reads_all:
+            return fetched
+        unknown = {e[end] for e in fetched for end in ("src_id", "dst_id")} - readable - unreadable
+        if unknown:
+            ok = await readable_ids(conn, viewer, unknown)
+            readable.update(ok)
+            unreadable.update(unknown - ok)
+        return [e for e in fetched if e["src_id"] in readable and e["dst_id"] in readable]
+
+    _ingest(await _readable_edges(await _fetch_edges_touching(conn, user_id, ids0)))
 
     # Pull the supersedes chains hop by hop (batched per hop, capped) so each
     # per-memory walk below has its full chain in hand.
@@ -551,15 +569,17 @@ async def apply_link_semantics(
         if not frontier:
             break
         _ingest(
-            list(
-                await conn.fetch(
-                    """
-                    SELECT id, src_id, dst_id, link_type, created_at
-                    FROM memory_links
-                    WHERE user_id = $1 AND link_type = 'supersedes' AND dst_id = ANY($2::int[])
-                    """,
-                    user_id,
-                    frontier,
+            await _readable_edges(
+                list(
+                    await conn.fetch(
+                        """
+                        SELECT id, src_id, dst_id, link_type, created_at
+                        FROM memory_links
+                        WHERE user_id = $1 AND link_type = 'supersedes' AND dst_id = ANY($2::int[])
+                        """,
+                        user_id,
+                        frontier,
+                    )
                 )
             )
         )
@@ -598,7 +618,7 @@ async def apply_link_semantics(
     # resolved-by fan-out) — one batched query.
     head_ids_new = [fid for fid, _ in final_slots if fid not in row_by_id]
     if head_ids_new:
-        _ingest(await _fetch_edges_touching(conn, user_id, head_ids_new))
+        _ingest(await _readable_edges(await _fetch_edges_touching(conn, user_id, head_ids_new)))
 
     # (b) resolved-by attachments from every SURVIVING result, capped per response.
     final_ids = {fid for fid, _ in final_slots}
@@ -620,7 +640,7 @@ async def apply_link_semantics(
     edges_covered = set(ids0) | set(head_ids_new)
     attach_ids_uncovered = [t for t, _ in attachments if t not in edges_covered]
     if attach_ids_uncovered:
-        _ingest(await _fetch_edges_touching(conn, user_id, attach_ids_uncovered))
+        _ingest(await _readable_edges(await _fetch_edges_touching(conn, user_id, attach_ids_uncovered)))
 
     # One row fetch for every served id that wasn't in the ranked set. Uses the
     # same projection as the retrieval legs (rank 0.0: these rows earned their

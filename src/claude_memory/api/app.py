@@ -685,9 +685,10 @@ async def delete_memory(memory_id: int, user: AuthUser = Depends(get_current_use
             user.user_id,
         )
         if not row:
-            # Check if memory exists but is owned by someone else
-            exists = await conn.fetchrow(
-                "SELECT id FROM memories WHERE id = $1 AND deleted_at IS NULL", memory_id
+            # Check if memory exists but is owned by someone else. One the caller cannot
+            # read answers like a missing one (read.hidden-looks-missing).
+            exists = await visibility.readable_ids(
+                conn, visibility.viewer_for(user.user_id), [memory_id]
             )
             if exists:
                 raise HTTPException(status_code=403, detail="Only the owner can delete a memory")
@@ -1175,6 +1176,13 @@ async def get_memory(memory_id: int, user: AuthUser = Depends(get_current_user))
             user.user_id,
             memory_id,
         )
+        viewer = visibility.viewer_for(user.user_id)
+        if not viewer.reads_all:
+            # The caller's own edges can point at a memory they no longer read (a share
+            # was revoked); those ids are left out.
+            ends = {e["src_id"] for e in edges} | {e["dst_id"] for e in edges}
+            readable = await visibility.readable_ids(conn, viewer, ends)
+            edges = [e for e in edges if e["src_id"] in readable and e["dst_id"] in readable]
 
     content = row["content"]
     if row["is_sensitive"]:
@@ -1400,7 +1408,11 @@ async def memory_count() -> str:
     """Count total memories."""
     pool = await get_pool()
     async with pool.acquire() as conn:
-        count = await conn.fetchval("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL")
+        params: list[Any] = []
+        clause = visibility.visible_clause(visibility.viewer_for(_current_user.get()), params)
+        count = await conn.fetchval(
+            f"SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL {clause}", *params
+        )
     return json.dumps({"count": count})
 
 

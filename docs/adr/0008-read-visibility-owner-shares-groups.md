@@ -18,10 +18,17 @@ Ivan, was about to get `homelab memory`, and he must not read Viktor's or Emil's
    then reads every user's memories; the alternative offered was a separate `assistant`
    group with tag shares. Admin queries carry no clause, so their SQL and results do not
    change.
-4. **Writes do not change** (`write.unchanged`). Admin membership grants no write.
+4. **Writes keep their owner and share checks** (`write.unchanged`), except for point 7. Admin membership grants no write.
 5. **Fail closed.** A malformed `MEMORY_GROUPS` yields no groups, and so no bypass
    (`groups.config`). A user id that starts with `group:` is refused (`groups.reserved-prefix`).
-6. **A hidden id answers 404**, the same as a missing one (`read.get-hidden-404`).
+6. **A hidden memory looks missing.** Get answers 404 like a missing id
+   (`read.get-hidden-404`), and update, delete and link creation answer as they do for a
+   missing id (`read.hidden-looks-missing`), so the id space does not reveal which
+   memories exist. Recall and get drop the caller's own links whose other end they can no
+   longer read.
+7. **The strongest share wins for write.** Before, a matching memory share decided alone,
+   so a read memory share hid a write tag share. With group targets several shares can
+   reach one caller, and the code now takes the strongest (`write.unchanged`).
 
 ## Consequences
 
@@ -42,3 +49,8 @@ Ivan, was about to get `homelab memory`, and he must not read Viktor's or Emil's
   matches. Recall stays under the 2,500 ms alert. A precomputed visible-id set would cut
   it if restricted users grow; that is a later change, not part of this one.
 - Changing a group restarts the pod (~80 s), because the setting is an env var.
+- A write-share holder can edit tags, and tags decide who reads through a tag share. So a
+  write share also lets its holder widen a memory's readers. Writes could always change
+  tags; this change makes tags part of who reads.
+- `/metrics` still reports the global memory count without authentication. It is an
+  aggregate and predates this change.

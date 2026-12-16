@@ -116,3 +116,16 @@ def visible_clause(viewer: Viewer, params: list[Any], table: str = "memories") -
                            AND vis_ts.shared_with = ANY({targets})
                            AND vis_ts.tag = ANY(SELECT trim(vis_t)
                                                 FROM unnest(string_to_array({table}.tags, ',')) AS vis_t)))"""
+
+
+async def readable_ids(conn: Any, viewer: Viewer, ids: "set[int] | list[int]") -> set[int]:
+    """The subset of ``ids`` that ``viewer`` may read and that still exists."""
+    if not ids:
+        return set()
+    params: list[Any] = [sorted(ids)]
+    clause = visible_clause(viewer, params)
+    rows = await conn.fetch(
+        f"SELECT id FROM memories WHERE id = ANY($1::int[]) AND deleted_at IS NULL {clause}",
+        *params,
+    )
+    return {r["id"] for r in rows}

@@ -95,6 +95,7 @@ def store(pg_url: str) -> Iterator[Store]:  # noqa: F811
         ids["W3"] = _insert(cur, "wizard", "shop supplier inventory list", "projects", "shopstock", None)
         ids["E1"] = _insert(cur, "emo", "vermont device config", "preferences", "vermont", None)
         ids["I1"] = _insert(cur, "ivan", "gradina opening hours", "facts", "garden", _near_probe(-1, 0.1))
+        ids["I2"] = _insert(cur, "ivan", "gradina delivery days", "facts", "garden", None)
         filler = frozenset(
             _insert(cur, "wizard", f"filler entry {n}", "facts", "filler", _near_probe(n, 0.01))
             for n in range(FILLER_ROWS)
@@ -107,12 +108,15 @@ def store(pg_url: str) -> Iterator[Store]:  # noqa: F811
         cur.execute(
             "INSERT INTO tag_shares (owner_id, tag, shared_with, permission) VALUES ('wizard', 'k8s', 'emo', 'read')"
         )
-        # ivan's own links into rows he cannot read: recall must neither redirect to the
-        # supersedes head nor attach the resolved-by target.
+        # ivan's own links, made while he could read the targets. Hidden W2 supersedes
+        # both I1 and I2; I1 is resolved by three hidden rows and then by visible W3. One
+        # statement gives the edges one created_at, so id order is the attach order.
         cur.execute(
             "INSERT INTO memory_links (user_id, src_id, dst_id, link_type) VALUES"
-            " ('ivan', %s, %s, 'supersedes'), ('ivan', %s, %s, 'resolved-by')",
-            (ids["W2"], ids["I1"], ids["I1"], ids["E1"]),
+            " ('ivan', %(W2)s, %(I1)s, 'supersedes'), ('ivan', %(W2)s, %(I2)s, 'supersedes'),"
+            " ('ivan', %(I1)s, %(E1)s, 'resolved-by'), ('ivan', %(I1)s, %(W1)s, 'resolved-by'),"
+            " ('ivan', %(I1)s, %(W2)s, 'resolved-by'), ('ivan', %(I1)s, %(W3)s, 'resolved-by')",
+            ids,
         )
     conn.close()
     yield Store(dsn=pg_url, ids=ids, filler=filler)
@@ -172,7 +176,7 @@ def _visible(store: Store, user: str) -> set[int]:
     return {
         "wizard": store.all_ids(),
         "muse": store.all_ids(),
-        "ivan": {i["I1"], i["W3"]},
+        "ivan": {i["I1"], i["I2"], i["W3"]},
         "emo": {i["E1"], i["W1"]},
         "nobody": set(),
     }[user]
@@ -241,10 +245,74 @@ async def test_read_every_surface_link_creation_needs_read_on_both_ends(api: Api
     """read.every-surface: the link read check refuses a target the caller cannot read."""
     i = store.ids
     refused = await api.post("ivan", f"/api/memories/{i['I1']}/links", {"target_id": i["W2"], "link_type": "see-also"})
-    assert refused.status_code in (403, 404)
+    assert refused.status_code == 404
     allowed = await api.post("ivan", f"/api/memories/{i['I1']}/links", {"target_id": i["W3"], "link_type": "see-also"})
     assert allowed.status_code == 200
     await api.delete("ivan", f"/api/memories/{i['I1']}/links/{i['W3']}/see-also")
+
+
+@pytest.mark.asyncio
+async def test_read_every_surface_links_follow_only_readable_rows(api: Api, store: Store) -> None:
+    """read.every-surface: hidden link ends are neither served, counted, nor listed."""
+    i = store.ids
+    hidden = {i["W1"], i["W2"], i["E1"]}
+    resp = await api.post("ivan", "/api/memories/recall", {"context": "gradina", "limit": 10})
+    memories = resp.json()["memories"]
+    served = {m["id"] for m in memories}
+    # Both rows superseded by hidden W2 stay, instead of folding into one missing head.
+    assert {i["I1"], i["I2"]} <= served
+    # Three hidden resolved-by targets do not use up the attach cap of three.
+    assert i["W3"] in served
+    assert not served & hidden
+    for m in memories:
+        assert not {link["id"] for link in m.get("links", [])} & hidden
+    got = (await api.get("ivan", f"/api/memories/{i['I1']}")).json()
+    assert not {e["id"] for e in got["links_in"] + got["links_out"]} & hidden
+    assert i["W3"] in {e["id"] for e in got["links_out"]}
+
+
+@pytest.mark.asyncio
+async def test_read_hidden_looks_missing_on_update_delete_and_link(api: Api, store: Store) -> None:
+    """read.hidden-looks-missing: writes on a hidden id answer exactly as on a missing id."""
+    i, missing = store.ids, 987654321
+    for method, path, body in (
+        ("put", "/api/memories/{}", {"importance": 0.7}),
+        ("delete", "/api/memories/{}", None),
+        ("post", "/api/memories/%d/links" % i["I1"], "target"),
+    ):
+        answers = []
+        for target in (i["W2"], missing):
+            if method == "put":
+                r = await api.put("ivan", path.format(target), body)
+            elif method == "delete":
+                r = await api.delete("ivan", path.format(target))
+            else:
+                r = await api.post("ivan", path, {"target_id": target, "link_type": "see-also"})
+            answers.append((r.status_code, r.json()))
+        hidden_answer, missing_answer = answers
+        assert hidden_answer[0] == missing_answer[0], (method, answers)
+        if method != "post":
+            assert json.dumps(hidden_answer[1]).replace(str(i["W2"]), "ID") == json.dumps(
+                missing_answer[1]
+            ).replace(str(missing), "ID"), (method, answers)
+    # A row the caller CAN read but not write still says so.
+    assert (await api.put("emo", f"/api/memories/{i['W1']}", {"importance": 0.7})).status_code == 403
+    mcp = json.loads(await _mcp_update(api, "ivan", i["W2"]))
+    assert mcp == json.loads(await _mcp_update(api, "ivan", missing))
+
+
+async def _mcp_update(api: Api, user: str, memory_id: int) -> str:
+    api.app_mod._current_user.set(user)
+    result: str = await api.app_mod.memory_update(id=memory_id, importance=0.7)
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user", VIEWERS)
+async def test_read_every_surface_mcp_count(api: Api, store: Store, user: str) -> None:
+    """read.every-surface: the MCP count tool counts only readable rows."""
+    api.app_mod._current_user.set(user)
+    assert json.loads(await api.app_mod.memory_count())["count"] == len(_visible(store, user))
 
 
 @pytest.mark.asyncio
@@ -301,7 +369,8 @@ async def test_read_dense_not_starved_for_a_user_with_few_rows(
     finally:
         await index_pool.close()
     served = {m["id"] for m in resp.json()["memories"]}
-    assert served == {store.ids["I1"]}
+    assert store.ids["I1"] in served
+    assert served <= _visible(store, "ivan")
 
 
 @pytest.mark.asyncio

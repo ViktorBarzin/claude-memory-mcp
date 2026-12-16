@@ -10,7 +10,9 @@ async def check_memory_permission(
 ) -> tuple[bool, str | None]:
     """Check if user_id has the required permission on memory_id.
 
-    Returns (allowed, owner_id).
+    Returns (allowed, owner_id). owner_id is None when the memory does not exist or the
+    caller cannot read it, so a hidden memory answers exactly like a missing one
+    (read.hidden-looks-missing).
     - Owner always has full access.
     - A member of the admin group may read every memory, but write only as anyone else.
     - Shares are checked in memory_shares and tag_shares, both to the user and to any
@@ -54,4 +56,6 @@ async def check_memory_permission(
     granted = {p["permission"] for p in permissions}
     if "write" in granted or (required == "read" and granted):
         return True, owner_id
+    if not granted and not viewer.reads_all:
+        return False, None
     return False, owner_id

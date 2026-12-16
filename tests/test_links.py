@@ -60,6 +60,17 @@ def _make_link_row(src_id, dst_id, link_type, *, link_id=1, age_seconds=0):
     )
 
 
+@pytest.fixture(autouse=True)
+def testuser_reads_everything(monkeypatch):
+    """These tests script every query the link code makes on a mock connection. A caller
+    outside the admin group also triggers a readability query per edge batch, which
+    tests/test_read_isolation.py covers against a real Postgres, so here the caller is an
+    admin member and the scripted queries stay the link code's own."""
+    from claude_memory.api import visibility
+
+    monkeypatch.setattr(visibility, "GROUP_MEMBERS", {"admin": frozenset({"testuser"})})
+
+
 @pytest.fixture
 def mock_pool():
     pool = MagicMock()
