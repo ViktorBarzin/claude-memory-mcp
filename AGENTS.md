@@ -85,6 +85,16 @@ The last line is the check: the path it prints must contain `.worktrees/`.
   survived a plain string test. `stamp_stored_origin` is the separate path for a tags value the
   server read back, which must NOT be stripped or an importance-only update would delete
   somebody else's provenance. There is deliberately NO importance ceiling.
+- **Reads are filtered per caller; groups decide who sees what** (2026-12-16, ADR-0008,
+  `specs/001-read-isolation`). A caller reads own memories, memories shared with them, and
+  memories shared with `group:<name>` for a group they are in. Members of `admin` read
+  everything. Groups come from `MEMORY_GROUPS` in the Terraform stack and fail closed.
+  EVERY read query must add `visibility.visible_clause(viewer_for(user_id), params)`: a new
+  read endpoint without it leaks the whole store, which is how it was before this change.
+  `tests/test_read_isolation.py` runs every read surface against a real Postgres as five
+  viewers; add a new surface there. The dense leg for non-admins needs
+  `hnsw.iterative_scan` (pgvector >= 0.8), and its test forces `enable_seqscan = off`
+  because a small table is read in full and passes either way.
 - **Non-blocking startup**: MCP server startup must not block on sync/HTTP calls (15s timeout)
 - **Suppress stderr**: Any stderr during startup causes Claude Code to reject the server
 - **NDJSON transport**: One JSON object per line, NOT Content-Length framing

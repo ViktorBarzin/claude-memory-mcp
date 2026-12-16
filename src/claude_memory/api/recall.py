@@ -37,6 +37,7 @@ from typing import Any, Optional
 import asyncpg  # type: ignore[import-untyped]
 
 from claude_memory.api import metrics
+from claude_memory.api.visibility import viewer_for, visible_clause
 from claude_memory.embeddings import Embedder, select_embedder
 
 logger = logging.getLogger(__name__)
@@ -168,11 +169,13 @@ async def _lexical_recall(
     if sort_by == "recency":
         order_clause = "created_at DESC"
 
+    viewer = viewer_for(user_id)
     category_filter = ""
     params: list[Any] = [user_id, query_text, limit]
     if category:
         category_filter = "AND category = $4"
         params.append(category)
+    visibility = visible_clause(viewer, params)
 
     with metrics.RECALL_LEG_LATENCY.labels(leg="and").time():
         rows = await conn.fetch(
@@ -185,6 +188,7 @@ async def _lexical_recall(
             WHERE deleted_at IS NULL
               AND (search_vector @@ query OR $2 = '')
               {category_filter}
+              {visibility}
             ORDER BY {order_clause}
             LIMIT $3
             """,
@@ -208,6 +212,7 @@ async def _lexical_recall(
             if category:
                 or_cat_filter = "AND category = $4"
                 or_params.append(category)
+            or_visibility = visible_clause(viewer, or_params)
             seen_ids = {r["id"] for r in all_rows}
             try:
                 with metrics.RECALL_LEG_LATENCY.labels(leg="or").time():
@@ -221,6 +226,7 @@ async def _lexical_recall(
                         WHERE deleted_at IS NULL
                           AND search_vector @@ query
                           {or_cat_filter}
+                          {or_visibility}
                         ORDER BY ts_rank(search_vector, query) DESC
                         LIMIT $3
                         """,
@@ -267,15 +273,14 @@ async def _dense_recall(
     response serializers expect.
     """
     category_filter = ""
-    # $1 user_id (owner/shared_by CASE), $2 qvec, $3 dense limit, [$4 category]
+    # $1 user_id (owner/shared_by CASE), $2 qvec, $3 dense limit, [$4 category], visibility
     params: list[Any] = [user_id, _vector_literal(qvec), _DENSE_LIMIT]
     if category:
         category_filter = "AND category = $4"
         params.append(category)
-
-    return list(
-        await conn.fetch(
-            f"""
+    viewer = viewer_for(user_id)
+    visibility = visible_clause(viewer, params)
+    sql = f"""
             SELECT id, content, category, tags, importance, is_sensitive,
                    0.0::float4 AS rank,
                    created_at, updated_at, user_id AS owner,
@@ -284,12 +289,21 @@ async def _dense_recall(
             WHERE embedding IS NOT NULL
               AND deleted_at IS NULL
               {category_filter}
+              {visibility}
             ORDER BY embedding <=> $2::halfvec
             LIMIT $3
-            """,
-            *params,
-        )
-    )
+            """
+    if viewer.reads_all:
+        return list(await conn.fetch(sql, *params))
+    # HNSW filters AFTER it picks its ef_search (40) candidates, so for a caller who can
+    # read few rows the plain scan returns the global nearest neighbours, all hidden, and
+    # an empty leg (read.dense-not-starved). An iterative scan keeps walking the index
+    # until the limit is met or hnsw.max_scan_tuples (20,000) is reached; strict_order
+    # keeps the distance order exact. SET LOCAL ends with the transaction, so the pooled
+    # connection goes back unchanged. pgvector >= 0.8 (live: 0.8.7).
+    async with conn.transaction():
+        await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+        return list(await conn.fetch(sql, *params))
 
 
 def _fuse(
@@ -617,17 +631,21 @@ async def apply_link_semantics(
         if mid not in row_by_id
     ]
     if missing_row_ids:
+        # A redirect head or attach target the caller cannot read is simply not fetched:
+        # the head falls back to the ranked original and the attachment is skipped below.
+        row_params: list[Any] = [user_id, missing_row_ids]
+        visibility = visible_clause(viewer_for(user_id), row_params)
         fetched_rows = await conn.fetch(
-            """
+            f"""
             SELECT id, content, category, tags, importance, is_sensitive,
                    0.0::float4 AS rank,
                    created_at, updated_at, user_id AS owner,
                    CASE WHEN user_id = $1 THEN NULL ELSE user_id END AS shared_by
             FROM memories
             WHERE deleted_at IS NULL AND id = ANY($2::int[])
+              {visibility}
             """,
-            user_id,
-            missing_row_ids,
+            *row_params,
         )
         for r in fetched_rows:
             row_by_id[r["id"]] = r

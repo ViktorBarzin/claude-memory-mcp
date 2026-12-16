@@ -1095,7 +1095,17 @@ def _mock_conn():
     acm.__aenter__ = AsyncMock(return_value=conn)
     acm.__aexit__ = AsyncMock(return_value=False)
     pool.acquire.return_value = acm
-    return pool, conn
+    return pool, _with_transaction(conn)
+
+
+def _with_transaction(conn):
+    """A caller outside the admin group runs the dense leg inside a transaction
+    (api/recall.py, read.dense-not-starved), so a mock conn has to offer one."""
+    tx = MagicMock()
+    tx.__aenter__ = AsyncMock(return_value=None)
+    tx.__aexit__ = AsyncMock(return_value=False)
+    conn.transaction = MagicMock(return_value=tx)
+    return conn
 
 
 @pytest.mark.asyncio
@@ -1337,7 +1347,7 @@ async def test_fused_recall_runs_dense_leg_concurrently_on_its_own_connection():
 
     dense_started = asyncio.Event()
     lex_conn = AsyncMock()
-    dense_conn = AsyncMock()
+    dense_conn = _with_transaction(AsyncMock())
 
     async def lexical_fetch(*_args):
         await asyncio.wait_for(dense_started.wait(), timeout=2)

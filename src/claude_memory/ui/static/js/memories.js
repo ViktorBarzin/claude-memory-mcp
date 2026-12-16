@@ -44,7 +44,8 @@ function memoriesBrowser() {
     async loadUsers() {
       try {
         const data = await api.get('/api/users');
-        this.allUsers = data.users;
+        // A group is a share target too: everyone in it reads what is shared with it.
+        this.allUsers = [...data.users, ...(data.groups || []).map(g => `group:${g}`)];
       } catch (e) { console.error('Failed to load users:', e); }
     },
 

@@ -41,6 +41,7 @@ from claude_memory.api.models import (
     canonicalize_category, validate_content_bound,
 )
 from claude_memory.api.muse_spec import build_muse_openapi
+from claude_memory.api import visibility
 from claude_memory.api.permissions import check_memory_permission
 from claude_memory.api.scopes import (
     MUSE_SPEC_PATH, is_allowed_for_external, stamp_origin, stamp_stored_origin,
@@ -158,6 +159,14 @@ def _log_key_scopes() -> None:
     if scopes:
         logger.info("API key scopes: %s", ", ".join(f"{u}={s}" for u, s in sorted(scopes.items())))
     for problem in auth_module.API_KEYS_PROBLEMS:
+        logger.error("%s", problem)
+    groups = visibility.GROUP_MEMBERS
+    if groups:
+        logger.info(
+            "Memory groups: %s",
+            "; ".join(f"{name}={','.join(sorted(users))}" for name, users in sorted(groups.items())),
+        )
+    for problem in visibility.GROUPS_PROBLEMS:
         logger.error("%s", problem)
 
 
@@ -278,9 +287,12 @@ async def auth_check(user: AuthUser = Depends(get_current_user)) -> dict[str, st
 
 @app.get("/api/users")
 async def list_users(user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
-    """Return list of known user IDs (excluding current user) for sharing typeahead."""
+    """Known user ids (excluding the caller) and group names, for the share typeahead.
+
+    A group is shared with as ``group:<name>``.
+    """
     all_users = sorted(set(_key_to_user.values()))
-    return {"users": [u for u in all_users if u != user.user_id]}
+    return {"users": [u for u in all_users if u != user.user_id], "groups": visibility.group_names()}
 
 
 @app.get("/api/memories/sync", response_model=SyncResponse)
@@ -450,7 +462,7 @@ async def list_memories(
 ) -> dict[str, Any]:
     pool = await get_pool()
 
-    # Build WHERE clauses dynamically — all memories are public
+    # Build WHERE clauses dynamically; the caller sees only rows they may read.
     where_clauses = ["deleted_at IS NULL"]
     count_params: list[Any] = []
     param_idx = 1
@@ -468,6 +480,8 @@ async def list_memories(
         param_idx += 1
 
     where = " AND ".join(where_clauses)
+    where += " " + visibility.visible_clause(visibility.viewer_for(user.user_id), count_params)
+    param_idx = len(count_params) + 1
     count_query = f"SELECT COUNT(*) FROM memories WHERE {where}"
 
     params: list[Any] = [*count_params, limit, offset]
@@ -505,7 +519,7 @@ async def list_memories(
 
 @app.get("/api/categories")
 async def list_categories(user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
-    """Return the category values IN USE across all users.
+    """Return the category values IN USE in the memories the caller can read.
 
     Not the list of legal values: a canonical category with no live rows is absent here.
     The vocabulary a write has to come from is the ``enum`` on every category field of
@@ -513,25 +527,32 @@ async def list_categories(user: AuthUser = Depends(get_current_user)) -> dict[st
     """
     pool = await get_pool()
     async with pool.acquire() as conn:
+        params: list[Any] = []
+        clause = visibility.visible_clause(visibility.viewer_for(user.user_id), params)
         rows = await conn.fetch(
-            "SELECT DISTINCT category FROM memories WHERE deleted_at IS NULL ORDER BY category",
+            f"SELECT DISTINCT category FROM memories WHERE deleted_at IS NULL {clause} ORDER BY category",
+            *params,
         )
     return {"categories": [r["category"] for r in rows]}
 
 
 @app.get("/api/tags")
 async def list_tags(user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
-    """Return all distinct tags with memory counts across all users."""
+    """Return the distinct tags, with memory counts, of the memories the caller can read."""
     pool = await get_pool()
+    params: list[Any] = []
+    clause = visibility.visible_clause(visibility.viewer_for(user.user_id), params)
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT trim(t) as tag, COUNT(*) as count
             FROM memories, unnest(string_to_array(tags, ',')) AS t
             WHERE deleted_at IS NULL AND tags != '' AND tags IS NOT NULL
+              {clause}
             GROUP BY trim(t)
             ORDER BY count DESC
             """,
+            *params,
         )
     return {"tags": [{"tag": r["tag"], "count": r["count"]} for r in rows]}
 
@@ -595,11 +616,11 @@ async def get_stats(user: AuthUser = Depends(get_current_user)) -> dict[str, Any
         shared_with_me = await conn.fetchval(
             """SELECT COUNT(DISTINCT m.id) FROM memories m
                WHERE m.deleted_at IS NULL AND (
-                 EXISTS (SELECT 1 FROM memory_shares ms WHERE ms.memory_id = m.id AND ms.shared_with = $1)
-                 OR EXISTS (SELECT 1 FROM tag_shares ts WHERE ts.owner_id = m.user_id AND ts.shared_with = $1
+                 EXISTS (SELECT 1 FROM memory_shares ms WHERE ms.memory_id = m.id AND ms.shared_with = ANY($1::text[]))
+                 OR EXISTS (SELECT 1 FROM tag_shares ts WHERE ts.owner_id = m.user_id AND ts.shared_with = ANY($1::text[])
                    AND EXISTS (SELECT 1 FROM unnest(string_to_array(m.tags, ',')) t WHERE trim(t) = ts.tag))
                )""",
-            user.user_id,
+            list(visibility.viewer_for(user.user_id).share_targets),
         )
 
     return {
@@ -616,11 +637,17 @@ async def get_stats(user: AuthUser = Depends(get_current_user)) -> dict[str, Any
 # from matching the literal segment as a path parameter.
 
 
+def _refuse_unknown_group(shared_with: str) -> None:
+    if visibility.is_unknown_group_target(shared_with):
+        raise HTTPException(status_code=400, detail=f"No such group: {shared_with}")
+
+
 @app.post("/api/memories/share-tag")
 async def share_tag(body: ShareTag, user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
     pool = await get_pool()
     if body.shared_with == user.user_id:
         raise HTTPException(status_code=400, detail="Cannot share with yourself")
+    _refuse_unknown_group(body.shared_with)
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -813,6 +840,7 @@ async def share_memory(memory_id: int, body: ShareMemory, user: AuthUser = Depen
             raise HTTPException(status_code=404, detail="Memory not found or not owned by you")
         if body.shared_with == user.user_id:
             raise HTTPException(status_code=400, detail="Cannot share with yourself")
+        _refuse_unknown_group(body.shared_with)
 
         await conn.execute(
             """
@@ -847,6 +875,8 @@ async def unshare_memory(memory_id: int, target_user: str, user: AuthUser = Depe
 @app.get("/api/memories/shared-with-me")
 async def shared_with_me(user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
     pool = await get_pool()
+    # Shares to the caller and to every group they are in.
+    targets = list(visibility.viewer_for(user.user_id).share_targets)
     async with pool.acquire() as conn:
         # Individual shares
         individual = await conn.fetch(
@@ -855,10 +885,10 @@ async def shared_with_me(user: AuthUser = Depends(get_current_user)) -> dict[str
                    m.created_at, m.updated_at, m.user_id AS shared_by, ms.permission
             FROM memories m
             JOIN memory_shares ms ON ms.memory_id = m.id
-            WHERE ms.shared_with = $1 AND m.deleted_at IS NULL
+            WHERE ms.shared_with = ANY($1::text[]) AND m.deleted_at IS NULL
             ORDER BY m.importance DESC
             """,
-            user.user_id,
+            targets,
         )
 
         # Tag shares
@@ -868,14 +898,14 @@ async def shared_with_me(user: AuthUser = Depends(get_current_user)) -> dict[str
                    m.created_at, m.updated_at, m.user_id AS shared_by, ts.permission
             FROM memories m
             JOIN tag_shares ts ON ts.owner_id = m.user_id
-            WHERE ts.shared_with = $1 AND m.deleted_at IS NULL
+            WHERE ts.shared_with = ANY($1::text[]) AND m.deleted_at IS NULL
               AND EXISTS (
                 SELECT 1 FROM unnest(string_to_array(m.tags, ',')) t
                 WHERE trim(t) = ts.tag
               )
             ORDER BY m.id, m.importance DESC
             """,
-            user.user_id,
+            targets,
         )
 
     seen_ids = set()
@@ -1118,17 +1148,21 @@ async def delete_memory_link(
 async def get_memory(memory_id: int, user: AuthUser = Depends(get_current_user)) -> dict[str, Any]:
     """One full memory with the caller's links, both directions (ADR-0007 ``get <id>``)."""
     pool = await get_pool()
+    params: list[Any] = [memory_id, user.user_id]
+    # A memory the caller cannot read answers 404 like a missing one, so the id space
+    # does not reveal which memories exist (read.get-hidden-404).
+    clause = visibility.visible_clause(visibility.viewer_for(user.user_id), params)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
+            f"""
             SELECT id, content, category, tags, expanded_keywords, importance, is_sensitive,
                    created_at, updated_at, user_id AS owner,
                    CASE WHEN user_id = $2 THEN NULL ELSE user_id END AS shared_by
             FROM memories
             WHERE id = $1 AND deleted_at IS NULL
+              {clause}
             """,
-            memory_id,
-            user.user_id,
+            *params,
         )
         if not row:
             raise HTTPException(status_code=404, detail="Memory not found")
@@ -1307,16 +1341,15 @@ async def memory_list(category: str | None = None, limit: int = 10000) -> str:
     """List stored memories."""
     pool = await get_pool()
 
+    params: list[Any] = [limit]
+    category_filter = ""
     if category:
-        query = """SELECT id, content, category, tags, importance, is_sensitive, created_at, updated_at, user_id AS owner
-                   FROM memories WHERE deleted_at IS NULL AND category = $1
-                   ORDER BY importance DESC LIMIT $2"""
-        params: list[Any] = [category, limit]
-    else:
-        query = """SELECT id, content, category, tags, importance, is_sensitive, created_at, updated_at, user_id AS owner
-                   FROM memories WHERE deleted_at IS NULL
-                   ORDER BY importance DESC LIMIT $1"""
-        params = [limit]
+        params.append(category)
+        category_filter = "AND category = $2"
+    clause = visibility.visible_clause(visibility.viewer_for(_current_user.get()), params)
+    query = f"""SELECT id, content, category, tags, importance, is_sensitive, created_at, updated_at, user_id AS owner
+               FROM memories WHERE deleted_at IS NULL {category_filter} {clause}
+               ORDER BY importance DESC LIMIT $1"""
 
     async with pool.acquire() as conn:
         rows = await conn.fetch(query, *params)
@@ -1382,6 +1415,8 @@ async def memory_share(id: int, shared_with: str, permission: str = "read") -> s
     """Share a memory with another user. Permission: 'read' or 'write'."""
     if permission not in ("read", "write"):
         return json.dumps({"error": "permission must be 'read' or 'write'"})
+    if visibility.is_unknown_group_target(shared_with):
+        return json.dumps({"error": f"No such group: {shared_with}"})
     pool = await get_pool()
     user_id = _current_user.get()
     async with pool.acquire() as conn:
@@ -1418,6 +1453,8 @@ async def memory_share_tag(tag: str, shared_with: str, permission: str = "read")
     """Share all memories with a given tag with another user. Future memories with this tag are automatically shared."""
     if permission not in ("read", "write"):
         return json.dumps({"error": "permission must be 'read' or 'write'"})
+    if visibility.is_unknown_group_target(shared_with):
+        return json.dumps({"error": f"No such group: {shared_with}"})
     pool = await get_pool()
     user_id = _current_user.get()
     async with pool.acquire() as conn:

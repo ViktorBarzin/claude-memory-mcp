@@ -536,11 +536,9 @@ async def test_an_update_leaves_provenance_it_did_not_write_in_place(api):
     alone. Rewriting the tags column there would delete wizard's provenance on wizard's
     row over a request that never mentioned tags."""
     ac, conn, app_mod = api
-    # check_memory_permission: the owner row, then the memory_shares row.
-    conn.fetchrow.side_effect = [
-        MockRow({"user_id": "wizard"}),
-        MockRow({"permission": "write"}),
-    ]
+    # check_memory_permission: the owner row, then the matching share rows.
+    conn.fetchrow.side_effect = [MockRow({"user_id": "wizard"})]
+    conn.fetch.return_value = [MockRow({"permission": "write"})]
     conn.fetchval.return_value = "wizard-tag,source:email"
     async with ac:
         resp = await ac.put("/api/memories/7", json={"importance": 0.95}, headers=MUSE)

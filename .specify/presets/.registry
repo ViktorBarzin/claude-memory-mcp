@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "presets": {
+    "topic-ids": {
+      "version": "1.0.0",
+      "source": "local",
+      "manifest_hash": "sha256:fe12a2a2a345d8f52da17c1e5cc63942f820f7c1eb8f70372595217f71ba4bd9",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {},
+      "registered_skills": {},
+      "installed_at": "2026-12-16T11:04:00.072077+00:00"
+    },
+    "topic-ids-outcomes": {
+      "version": "1.0.0",
+      "source": "local",
+      "manifest_hash": "sha256:30c032175fb8d698e9c206bf462ac4d9ea71d1652733580b079a27d5e2a74317",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {},
+      "registered_skills": {},
+      "installed_at": "2026-12-16T11:04:01.215717+00:00"
+    }
+  }
+}

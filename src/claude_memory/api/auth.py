@@ -66,6 +66,10 @@ def _validate_user_id(user_id: object) -> str:
         raise _EntryProblem("the user id contains a comma, which the origin tag cannot carry")
     if any(unicodedata.category(ch)[0] == "C" for ch in user_id):
         raise _EntryProblem("the user id contains a control character")
+    if user_id.startswith("group:"):
+        # A share to group:<name> reaches the group's members (api/visibility.py), so a
+        # user with that id would be indistinguishable from the group in every share.
+        raise _EntryProblem("the user id starts with 'group:', which names a group in shares")
     return user_id
 
 
