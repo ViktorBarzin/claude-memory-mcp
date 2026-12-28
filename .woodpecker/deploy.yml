@@ -7,15 +7,15 @@
 when:
   - event: manual
 
-steps:
-  - name: check-vars
-    image: alpine
-    commands:
-      - "[ -n \"$IMAGE_TAG\" ] || (echo 'IMAGE_TAG not set — refusing to deploy'; exit 1)"
+# No clone: the deploy step only runs kubectl against the cluster, so the
+# repo checkout (one pod per deploy) is never read.
+skip_clone: true
 
+steps:
   - name: deploy
     image: bitnami/kubectl:latest
     commands:
+      - "[ -n \"$IMAGE_TAG\" ] || (echo 'IMAGE_TAG not set — refusing to deploy'; exit 1)"
       - "kubectl -n claude-memory set image deployment/claude-memory claude-memory=${IMAGE_NAME}:${IMAGE_TAG}"
       # 900s, not the generated 300s. This pod is pinned to k8s-node1 by its
       # nvidia.com/gpu request and its strategy is Recreate, so a deploy whose layers are
