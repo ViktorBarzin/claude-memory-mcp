@@ -11,7 +11,7 @@ FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf6
 
 RUN pip install --no-cache-dir \
       "onnxruntime~=1.26.0" "huggingface_hub>=0.25" "transformers>=4.45" "torch>=2.4" \
-      "sentence-transformers>=3.0" "tokenizers>=0.20" \
+      "sentence-transformers>=3.0" "tokenizers>=0.20,<1" \
       --extra-index-url https://download.pytorch.org/whl/cpu
 
 ENV OUT_DIR=/export \
@@ -29,26 +29,6 @@ RUN python /export_onnx.py export \
     && find /export /gate-reference.json -exec touch -d @0 {} +
 
 
-# ── stage 1b: the fidelity gate ─────────────────────────────────────────────────
-# Scores the graph stage 1 wrote, through the PRODUCTION inference path, and fails the
-# build if it drifted from the sentence-transformers reference. Reasons it is its own
-# stage: it needs `claude_memory` importable and therefore src/, which would otherwise
-# drag the export down below a source-dependent layer; and it now scores the exact bytes
-# the runtime copies rather than a staging directory assembled beside them.
-#
-# The gate is not optional decoration: the first version of this image shipped a graph
-# whose vectors scored cosine 0.16-0.37 against the reference while passing every cheap
-# check (dim, unit norm, conventions, latency).
-FROM exporter AS gate
-
-WORKDIR /gate
-COPY pyproject.toml README.md ./
-COPY src/ src/
-RUN pip install --no-cache-dir --no-deps .
-RUN python /export_onnx.py gate \
-    && touch -d @0 /gate-passed
-
-
 # ── stage 2: runtime ────────────────────────────────────────────────────────────
 # LAYER ORDER IS LOAD-BEARING. Every source-independent layer sits above every
 # source-dependent one, because BuildKit re-executes every layer above a cache miss and
@@ -57,7 +37,7 @@ RUN python /export_onnx.py gate \
 # layers were shared; each cold pull of it writes 9.2-12.3 GB to k8s-node1's root
 # filesystem, which is what filled that disk and cost 130 cached images to kubelet's image
 # GC on 2026-09-01. Anything added below the marker near the bottom re-ships per commit.
-FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS base
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime-deps
 
 WORKDIR /app
 
@@ -84,8 +64,14 @@ RUN python -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['p
 # The [cuda,cudnn] extras carry the CUDA and cuDNN userspace libraries; the NVIDIA
 # container runtime injects only the driver. One wheel serves both the GPU path and its
 # CPU fallback. No torch, no sentence-transformers.
+#
+# tokenizers is capped below 1.0 on purpose. 1.0.0 has no `Tokenizer.encode`, which
+# embeddings.py calls on every embed, and with only `>=0.20` every rebuild that pulled 1.0.0 (the
+# python:3.12-slim digest bump 51b56e8 on 2026-12-24, the README commit c9ab801 on
+# 2026-12-29) deployed an embedder that failed every write while /health stayed green.
+# Lifting the cap means porting embeddings.py to the 1.x API; the gate below then proves it.
 RUN pip install --no-cache-dir "onnxruntime-gpu[cuda,cudnn]~=1.26.0" \
-         "nvidia-cublas-cu12~=12.0" "tokenizers>=0.20" "numpy>=1.26"
+         "nvidia-cublas-cu12~=12.0" "tokenizers>=0.20,<1" "numpy>=1.26"
 
 # Both CPU-fallback regressions above were SILENT: onnxruntime does not raise when a
 # requested execution provider is unavailable, it logs to stderr and hands back a working
@@ -110,6 +96,32 @@ ENV MEMORY_ONNX_MODEL_DIR=/opt/onnx-embed
 # reintroduction should fail loudly rather than add a startup dependency on huggingface.co.
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1
+
+
+# ── stage 2b: the fidelity gate ─────────────────────────────────────────────────
+# Scores the baked graph through the PRODUCTION inference path and fails the build if it
+# drifted from the sentence-transformers reference the exporter wrote. The first version of
+# this image shipped a graph whose vectors scored cosine 0.16-0.37 against the reference
+# while passing every cheap check (dim, unit norm, conventions, latency).
+#
+# It builds FROM runtime-deps, so it runs on the exact onnxruntime, tokenizers and numpy
+# the image ships and scores the exact bytes in /opt/onnx-embed. It used to build FROM
+# exporter, where the other packages kept tokenizers below 1.0, so on 2026-12-24 it
+# passed while the runtime stage installed tokenizers 1.0.0 and every embed failed in
+# production. It is a separate stage because it needs src/, and src/ inside runtime-deps
+# would put the CUDA and model layers below a source-dependent layer.
+FROM runtime-deps AS gate
+
+COPY --from=exporter /gate-reference.json /gate-reference.json
+COPY docker/export_onnx.py /export_onnx.py
+COPY src/ src/
+RUN pip install --no-cache-dir --no-deps . \
+    && OUT_DIR=/opt/onnx-embed GATE_REFERENCE=/gate-reference.json python /export_onnx.py gate \
+    && touch -d @0 /gate-passed
+
+
+# ── stage 2c: runtime ───────────────────────────────────────────────────────────
+FROM runtime-deps AS runtime
 
 # ── everything below this line depends on src/ and re-ships on every source commit ──
 COPY src/ src/

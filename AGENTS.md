@@ -167,10 +167,14 @@ The last line is the check: the path it prints must contain `.worktrees/`.
 
 ## CI/CD
 - **Build**: GitHub Actions → `ghcr.io/viktorbarzin/claude-memory-mcp` (ADR-0002, off-infra;
-  NOT DockerHub). Three stages: `exporter` traces the ONNX graph with torch/optimum and
-  depends only on `docker/export_onnx.py`; `gate` adds `src/` and scores the graph through
-  the production embedder; the runtime stage carries onnxruntime and a tokenizer instead of
-  a training framework. The runtime copies the model `--from=exporter` and the gate's marker
+  NOT DockerHub). Four stages: `exporter` fetches the ONNX graph and writes reference
+  vectors with torch and sentence-transformers, and depends only on `docker/export_onnx.py`;
+  `runtime-deps` installs onnxruntime, tokenizers and numpy and bakes the graph in;
+  `gate` builds FROM `runtime-deps`, adds `src/` and scores the baked graph through the
+  production embedder, so it tests the dependency set that ships; `runtime` builds FROM
+  `runtime-deps` and adds `src/`. A gate run in any other environment can pass while
+  production fails: it did on 2026-12-24, when the exporter held tokenizers below 1.0 and
+  the runtime installed 1.0.0. The runtime copies the gate's marker
   `--from=gate` — that marker is the ONLY thing keeping the gate in the dependency graph,
   because BuildKit prunes stages nothing references. Delete the `COPY --from=gate` line and
   the fidelity gate silently stops running.
