@@ -159,11 +159,30 @@ async def _lexical_recall(
 ) -> list[Any]:
     """Run the CURRENT lexical recall SQL verbatim and return the ordered rows.
 
-    This is the flags-off no-op path and leg 1 of the fused path. It reproduces, exactly,
-    the AND-match + relevance-bounded OR-broaden fallback that previously lived inline in
-    both ``recall_memories`` and ``memory_recall`` — same columns, same ordering, same
+    This is the flags-off no-op path. It reproduces, exactly, the AND-match +
+    relevance-bounded OR-broaden fallback that previously lived inline in both
+    ``recall_memories`` and ``memory_recall`` — same columns, same ordering, same
     OR-broaden floor — so flags-off behaviour is byte-identical to today.
     """
+    rows = await _and_match(
+        conn, user_id=user_id, query_text=query_text, sort_by=sort_by,
+        category=category, limit=limit,
+    )
+    return await _or_broaden(
+        conn, rows, user_id=user_id, query_text=query_text, category=category, limit=limit,
+    )
+
+
+async def _and_match(
+    conn: Any,
+    *,
+    user_id: str,
+    query_text: str,
+    sort_by: str,
+    category: Optional[str],
+    limit: int,
+) -> list[Any]:
+    """The precise ``plainto_tsquery`` match: every query word must be present."""
     hybrid_score = _lexical_score_expr(sort_by)
     order_clause = f"{hybrid_score} DESC"
     if sort_by == "recency":
@@ -195,13 +214,28 @@ async def _lexical_recall(
             *params,
         )
 
-    all_rows = list(rows)
+    return list(rows)
 
-    # If AND-match returned too few results, broaden to OR-match. Unlike the
-    # AND-match's plainto_tsquery, this goes through to_tsquery, which PARSES
-    # its input — so tokens are sanitized of tsquery metacharacters first, and
-    # a residual syntax error degrades to the AND rows already in hand (recall
-    # runs on every prompt; a weird query string must never 500 it).
+
+async def _or_broaden(
+    conn: Any,
+    rows: list[Any],
+    *,
+    user_id: str,
+    query_text: str,
+    category: Optional[str],
+    limit: int,
+) -> list[Any]:
+    """Fill ``rows`` up to ``limit`` with OR-match rows that clear the relevance floor.
+
+    The costliest step of recall: a few common words OR-ed together match a large share
+    of the store, and every match is ranked. Unlike the AND-match's plainto_tsquery, this
+    goes through to_tsquery, which PARSES its input — so tokens are sanitized of tsquery
+    metacharacters first, and a residual syntax error degrades to the AND rows already in
+    hand (recall runs on every prompt; a weird query string must never 500 it).
+    """
+    all_rows = list(rows)
+    viewer = viewer_for(user_id)
     if len(all_rows) < limit and query_text:
         words = query_text.split()
         tokens = _sanitize_tsquery_tokens(words)
@@ -421,6 +455,9 @@ async def _fused_recall(
     lexical leg on a second pooled connection, so a recall waits for the slower of the two
     rather than their sum. Both legs are read-only and fusion only starts once both have
     finished, so the served rows are the same as running them in sequence.
+
+    With the dense leg on, the lexical leg is the AND-match alone; the OR-broaden runs
+    after both legs only when together they return fewer than ``limit`` distinct rows.
     """
     if not (embeddings_enabled() and query_text):
         lexical_rows = await _lexical_recall(
@@ -450,7 +487,7 @@ async def _fused_recall(
     # counts it as a recall error); the in-flight dense leg is cancelled with it.
     dense_task = asyncio.ensure_future(dense) if pool is not None else None
     try:
-        lexical_rows = await _lexical_recall(
+        lexical_rows = await _and_match(
             conn,
             user_id=user_id,
             query_text=query_text,
@@ -465,6 +502,21 @@ async def _fused_recall(
             dense.close()
         raise
     dense_rows = await (dense_task if dense_task is not None else dense)
+
+    # The OR-broaden only fills the list up to `limit`, so it runs only when the AND-match
+    # and the dense leg together fall short: the dense leg failed (embedding outage), or it
+    # returned few rows. Otherwise its rows only dilute the fusion, and they cost 65% of
+    # server recall time. Measured on the 119-query eval set at limit 30, skipping it
+    # raised recall@5 from 0.639 to 0.704 and MRR from 0.537 to 0.635.
+    if len({r["id"] for r in lexical_rows} | {r["id"] for r in dense_rows}) < limit:
+        lexical_rows = await _or_broaden(
+            conn,
+            lexical_rows,
+            user_id=user_id,
+            query_text=query_text,
+            category=category,
+            limit=limit,
+        )
 
     return _fuse(lexical_rows, dense_rows, limit=limit)
 

@@ -147,6 +147,16 @@ The last line is the check: the path it prints must contain `.worktrees/`.
   many terms matches 68-95% of the store, so Postgres correctly abandons the GIN index and
   sequentially scans every row computing `ts_rank`. Before reaching for `hnsw.ef_search` or
   anything dense, read the plan for the OR query.
+- **With the dense leg on, the OR-broaden runs only when the AND-match and the dense leg
+  together return fewer than `limit` distinct rows** (2026-12-30). The dense leg asks for 50
+  and gets 40 for an admin caller (`hnsw.ef_search` defaults to 40), so at the default
+  limit of 30 the broaden now runs only when the dense leg fails (an embedding outage),
+  which keeps the lexical fill for that case. This one is NOT
+  result-preserving, so it was decided on relevance: production `_fused_recall` over a
+  local copy of the live table, scored with the 119-query eval set (gold ids bridged by
+  content), went from recall@5 0.639 to 0.704 and MRR 0.537 to 0.635; 17 queries improved
+  and 8 got worse at recall@5. Server recall went from p50 56 ms to 6.5 ms on that copy,
+  and from about 1 s to 5 ms on a 10x copy. Flags-off recall is unchanged.
 - **Anything touching the OR-broaden must be checked for row-identity, not just speed.**
   Two changes were safe because they are provably result-preserving: the `OR_BROADEN_MIN_RANK`
   floor is applied in Python after `ORDER BY rank DESC ... LIMIT` (a threshold on the sort

@@ -59,7 +59,7 @@ The API server keeps a generated `search_vector` column with a GIN index. Fields
 - `sort_by="importance"`: `ts_rank * 0.4 + importance * 0.6`
 - `sort_by="recency"`: `created_at DESC`
 
-`limit` defaults to 30 on the API (maximum 10000). The `plainto_tsquery` match requires every word. When it returns fewer than `limit` rows and the query has more than one word, recall widens to an OR match and keeps only rows with `ts_rank >= 0.01`.
+`limit` defaults to 30 on the API (maximum 10000). The `plainto_tsquery` match requires every word. When it returns fewer than `limit` rows and the query has more than one word, recall widens to an OR match and keeps only rows with `ts_rank >= 0.01`. With the dense leg on, that OR match runs only when the AND match and the dense leg together return fewer than `limit` distinct rows, which at the default limit means only when the dense leg fails.
 
 When `MEMORY_EMBEDDINGS_ENABLED=1`, new non-sensitive memories are embedded on write and recall adds a **dense leg**: a pgvector HNSW search over a `halfvec(1024)` column. The lexical and dense result lists are fused with weighted reciprocal rank fusion (k = 60), and importance multiplies the fused score. The embedding backend is chosen by `MEMORY_EMBEDDING_BACKEND` (`onnx`, `voyage` or `bge`). Sensitive memories are never embedded. With the flag off, recall runs the lexical query alone. Code: `src/claude_memory/api/recall.py`, `src/claude_memory/embeddings.py`; decisions: [ADR-0001](adr/0001-pursue-hybrid-retrieval-embeddings-and-concept-graph.md) to [ADR-0006](adr/0006-pgvector-hnsw-halfvec-1024d-embeddings.md).
 

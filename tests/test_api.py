@@ -1180,6 +1180,86 @@ async def test_fused_recall_flags_off_or_broaden_preserved():
     assert {r["id"] for r in out} == {1, 2}
 
 
+def _or_broaden_ran(conn) -> bool:
+    # The AND-match uses plainto_tsquery; only the OR-broaden calls to_tsquery bare.
+    return any(", to_tsquery('english'" in c.args[0] for c in conn.fetch.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_fused_recall_skips_or_broaden_when_and_plus_dense_fill_the_limit():
+    """The OR-broaden exists to fill the result list to `limit`. With embeddings on, the
+    dense leg already fills it, and the OR rows only dilute the fusion (measured on the
+    119-query eval: recall@5 0.639 with the OR rows, 0.704 without), so it must not run."""
+    from claude_memory.api import recall as recall_mod
+
+    pool, conn = _mock_conn()
+    conn.fetch.side_effect = [
+        [_make_memory_row(id=1)],                                # AND-match: sparse
+        [_make_memory_row(id=i) for i in range(1, 4)],           # dense: fills limit=3
+    ]
+    embedder = MagicMock()
+    embedder.embed_query.return_value = [0.0] * 1024
+
+    with patch.dict(os.environ, {"MEMORY_EMBEDDINGS_ENABLED": "1", "MEMORY_GRAPH_ENABLED": ""}):
+        out = await recall_mod._fused_recall(
+            conn, user_id="u", query_text="two words", sort_by="relevance",
+            category=None, limit=3, pool=None, embedder=embedder,
+        )
+
+    assert not _or_broaden_ran(conn)
+    assert {r["id"] for r in out} == {1, 2, 3}
+
+
+@pytest.mark.asyncio
+async def test_fused_recall_runs_or_broaden_when_the_dense_leg_fails():
+    """Embedding outage: the dense leg degrades to [], so the OR-broaden must run exactly
+    as it does with embeddings off, or recall loses its fill (lexical-only recall@5 falls
+    from 0.463 to 0.292 on the eval set without it)."""
+    from claude_memory.api import recall as recall_mod
+
+    pool, conn = _mock_conn()
+    conn.fetch.side_effect = [
+        [_make_memory_row(id=1)],   # AND-match: sparse
+        [_make_memory_row(id=2)],   # OR-broaden
+    ]
+    embedder = MagicMock()
+    embedder.embed_query.side_effect = RuntimeError("model load failed")
+
+    with patch.dict(os.environ, {"MEMORY_EMBEDDINGS_ENABLED": "1", "MEMORY_GRAPH_ENABLED": ""}):
+        out = await recall_mod._fused_recall(
+            conn, user_id="u", query_text="two words", sort_by="relevance",
+            category=None, limit=30, pool=pool, embedder=embedder,
+        )
+
+    assert _or_broaden_ran(conn)
+    assert [r["id"] for r in out] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_fused_recall_runs_or_broaden_when_and_plus_dense_fall_short():
+    """A dense leg that returns fewer rows than needed (a caller who can read little of the
+    store, or a large limit) leaves the list short, so the OR-broaden still fills it."""
+    from claude_memory.api import recall as recall_mod
+
+    pool, conn = _mock_conn()
+    conn.fetch.side_effect = [
+        [_make_memory_row(id=1)],                            # AND-match
+        [_make_memory_row(id=1), _make_memory_row(id=2)],    # dense: overlaps, 2 distinct
+        [_make_memory_row(id=3)],                            # OR-broaden
+    ]
+    embedder = MagicMock()
+    embedder.embed_query.return_value = [0.0] * 1024
+
+    with patch.dict(os.environ, {"MEMORY_EMBEDDINGS_ENABLED": "1", "MEMORY_GRAPH_ENABLED": ""}):
+        out = await recall_mod._fused_recall(
+            conn, user_id="u", query_text="two words", sort_by="relevance",
+            category=None, limit=3, pool=None, embedder=embedder,
+        )
+
+    assert _or_broaden_ran(conn)
+    assert {r["id"] for r in out} == {1, 2, 3}
+
+
 @pytest.mark.asyncio
 async def test_fused_recall_embeddings_on_dense_leg_reranks_with_post_fusion_importance():
     """challenger must_fix: with embeddings ON, the dense leg joins the SHARED fused pool
