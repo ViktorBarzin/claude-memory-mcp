@@ -147,16 +147,22 @@ The last line is the check: the path it prints must contain `.worktrees/`.
   many terms matches 68-95% of the store, so Postgres correctly abandons the GIN index and
   sequentially scans every row computing `ts_rank`. Before reaching for `hnsw.ef_search` or
   anything dense, read the plan for the OR query.
-- **With the dense leg on, the OR-broaden runs only when the AND-match and the dense leg
-  together return fewer than `limit` distinct rows** (2026-12-30). The dense leg asks for 50
-  and gets 40 for an admin caller (`hnsw.ef_search` defaults to 40), so at the default
-  limit of 30 the broaden now runs only when the dense leg fails (an embedding outage),
-  which keeps the lexical fill for that case. This one is NOT
-  result-preserving, so it was decided on relevance: production `_fused_recall` over a
-  local copy of the live table, scored with the 119-query eval set (gold ids bridged by
-  content), went from recall@5 0.639 to 0.704 and MRR 0.537 to 0.635; 17 queries improved
-  and 8 got worse at recall@5. Server recall went from p50 56 ms to 6.5 ms on that copy,
-  and from about 1 s to 5 ms on a 10x copy. Flags-off recall is unchanged.
+- **With the dense leg on, a query of 20 or more words (`_OR_SKIP_MIN_WORDS`) skips the
+  OR-broaden when the AND-match and the dense leg together return at least `limit`
+  distinct rows** (2026-12-30). Shorter queries are unchanged. This is NOT
+  result-preserving, so it was decided on relevance: 140 real queries from the week to
+  2026-12-30 (agent `homelab memory recall` searches and 20-150 word user prompts),
+  pooled top 10 of both versions, graded 0-2 by an LLM judge. For agent searches, which
+  were all 15 words or fewer, skipping the broaden cost nDCG@10 (0.809 to 0.707 at 4-7
+  words) because the OR rows carry real keyword matches. For 20+ word prompts it raised
+  nDCG@10 from 0.533 to 0.640 and recall@10 from 0.664 to 0.852, and server recall went
+  from p50 122 ms to 34 ms on a local copy of the live table. Word-count and dense-distance
+  gates below 16 words or on top of AND-hit counts did not keep the agent classes whole.
+- **A long query's broaden is hedged** (`_OR_HEDGE_S`, 0.1 s): if the dense leg is not back
+  by then the broaden starts anyway on the lexical connection and is cancelled, and the
+  cancel awaited, if the dense leg then fills the list. A dense leg that fails fast runs
+  the broaden right after it, which measured the same as running it alongside; one that
+  hangs and then fails no longer adds the broaden's time on top.
 - **Anything touching the OR-broaden must be checked for row-identity, not just speed.**
   Two changes were safe because they are provably result-preserving: the `OR_BROADEN_MIN_RANK`
   floor is applied in Python after `ORDER BY rank DESC ... LIMIT` (a threshold on the sort

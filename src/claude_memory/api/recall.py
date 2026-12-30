@@ -66,6 +66,19 @@ _W_DENSE = 1.0
 #: How many candidates the dense ANN leg pulls before fusion (mirrors the offline depth).
 _DENSE_LIMIT = 50
 
+#: A query of at least this many words skips the OR-broaden when the AND-match and the
+#: dense leg already fill the limit. Judged on 140 real queries from the week to
+#: 2026-12-30: for agent searches (all 15 words or fewer) the OR rows carry real keyword
+#: matches and skipping them cost nDCG@10 (0.809 -> 0.707 at 4-7 words); for 20-150 word
+#: prompts they are noise and skipping them raised nDCG@10 from 0.533 to 0.640.
+_OR_SKIP_MIN_WORDS = 20
+
+#: How long a long query's OR-broaden waits for the dense leg before starting anyway.
+#: A warm embed takes 26 ms p50 and 32 ms p95 for a 20-150 word prompt, and the HNSW
+#: search 5-30 ms, so a healthy dense leg is back well inside it. The hedge bounds how
+#: long a dense leg that hangs rather than fails can hold an outage's broaden back.
+_OR_HEDGE_S = 0.1
+
 #: OR-broadening fallback: when the precise AND-match is sparse we widen to an OR-match
 #: to fill results, but only with rows whose relevance (ts_rank) clears this floor. Below
 #: it a row merely contains one query word incidentally — noise. Shared by both entry
@@ -456,8 +469,9 @@ async def _fused_recall(
     rather than their sum. Both legs are read-only and fusion only starts once both have
     finished, so the served rows are the same as running them in sequence.
 
-    With the dense leg on, the lexical leg is the AND-match alone; the OR-broaden runs
-    after both legs only when together they return fewer than ``limit`` distinct rows.
+    For a query of ``_OR_SKIP_MIN_WORDS`` words or more, the lexical leg is the AND-match
+    alone, and the OR-broaden runs only when the two legs together return fewer than
+    ``limit`` distinct rows: when the dense leg failed, or returned few rows.
     """
     if not (embeddings_enabled() and query_text):
         lexical_rows = await _lexical_recall(
@@ -482,12 +496,19 @@ async def _fused_recall(
         category=category,
         embedder=embedder,
     )
+    # Short queries keep the full lexical leg (AND + OR-broaden) running beside the dense
+    # leg, exactly as before. Long ones run the AND-match alone and broaden only if the
+    # two legs together fall short of `limit` (see _OR_SKIP_MIN_WORDS).
+    broaden_later = len(query_text.split()) >= _OR_SKIP_MIN_WORDS
+    lexical_leg = _and_match if broaden_later else _lexical_recall
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     # Without a pool there is one connection and it serves one query at a time, so the
-    # dense leg waits for the lexical one. A lexical failure still raises (the endpoint
-    # counts it as a recall error); the in-flight dense leg is cancelled with it.
+    # dense leg waits for the lexical one.
     dense_task = asyncio.ensure_future(dense) if pool is not None else None
+    or_task: "Optional[asyncio.Future[list[Any]]]" = None
     try:
-        lexical_rows = await _and_match(
+        lexical_rows = await lexical_leg(
             conn,
             user_id=user_id,
             query_text=query_text,
@@ -495,28 +516,48 @@ async def _fused_recall(
             category=category,
             limit=limit,
         )
-    except BaseException:
+        if dense_task is None:
+            dense_rows = await dense
+        else:
+            if broaden_later:
+                # Hedge: a dense leg that fails usually fails within milliseconds and the
+                # broaden starts right after it. One that hangs (no free pooled connection,
+                # a stuck GPU) would hold an outage's broaden back, so past _OR_HEDGE_S it
+                # starts on this connection, which the AND-match has finished with, and is
+                # cancelled below if the dense leg then fills the list.
+                remaining = _OR_HEDGE_S - (loop.time() - started)
+                done, _ = await asyncio.wait({dense_task}, timeout=max(remaining, 0.0))
+                if not done:
+                    or_task = asyncio.ensure_future(
+                        _or_broaden(
+                            conn, lexical_rows, user_id=user_id, query_text=query_text,
+                            category=category, limit=limit,
+                        )
+                    )
+            dense_rows = await dense_task
+        if broaden_later and (
+            len({r["id"] for r in lexical_rows} | {r["id"] for r in dense_rows}) < limit
+        ):
+            if or_task is None:
+                lexical_rows = await _or_broaden(
+                    conn, lexical_rows, user_id=user_id, query_text=query_text,
+                    category=category, limit=limit,
+                )
+            else:
+                lexical_rows = await or_task
+                or_task = None
+    finally:
+        # A lexical failure still raises (the endpoint counts it as a recall error), and a
+        # leg still in flight is cancelled with it. A hedged broaden the dense leg made
+        # unnecessary is cancelled too; awaiting it lets asyncpg finish cancelling the
+        # query before the caller reuses the connection.
         if dense_task is not None:
             dense_task.cancel()
         else:
-            dense.close()
-        raise
-    dense_rows = await (dense_task if dense_task is not None else dense)
-
-    # The OR-broaden only fills the list up to `limit`, so it runs only when the AND-match
-    # and the dense leg together fall short: the dense leg failed (embedding outage), or it
-    # returned few rows. Otherwise its rows only dilute the fusion, and they cost 65% of
-    # server recall time. Measured on the 119-query eval set at limit 30, skipping it
-    # raised recall@5 from 0.639 to 0.704 and MRR from 0.537 to 0.635.
-    if len({r["id"] for r in lexical_rows} | {r["id"] for r in dense_rows}) < limit:
-        lexical_rows = await _or_broaden(
-            conn,
-            lexical_rows,
-            user_id=user_id,
-            query_text=query_text,
-            category=category,
-            limit=limit,
-        )
+            dense.close()  # no-op once awaited
+        if or_task is not None:
+            or_task.cancel()
+            await asyncio.gather(or_task, return_exceptions=True)
 
     return _fuse(lexical_rows, dense_rows, limit=limit)
 
