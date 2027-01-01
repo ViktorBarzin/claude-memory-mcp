@@ -222,7 +222,8 @@ The last line is the check: the path it prints must contain `.worktrees/`.
   raised from the generated 300s: the pod is pinned to k8s-node1 by its `nvidia.com/gpu`
   request with strategy `Recreate`, and a cold pull of this image measured **6m24.561s** — so
   300s reported a timeout on rollouts that then succeeded.
-- **Image tags**: 8-char git SHA
+- **Image tags**: each master build releases the next semver `vX.Y.Z` (Forgejo tag, at least a patch)
+  and the image gets `X.Y.Z`, the 8-char git SHA and `latest`; the deploy sets `X.Y.Z`.
 - **`onnxruntime-gpu` is pinned to `~=1.26.0`** — from 1.27 the GPU wheel targets CUDA 13,
   and k8s-node1 runs driver 570 / CUDA 12.8. `nvidia-cublas-cu12` is listed explicitly
   because ORT links cuBLAS without declaring it.
